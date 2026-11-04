@@ -65,6 +65,8 @@ python warp2pytom.py \
   --mode array \
   --per-tilt-weighting \
   --tomogram-ctf-model phase-flip \
+  -r \
+  --rng-seed 1234 \
   --dry-run
 ```
 
