@@ -60,9 +60,6 @@ TS_DEFOCUS_MIN="0.5"
 OUT_AVERAGE_HALVES="true"
 HALFMAP_FRAMES="true"
 
-MISS_TRAIN_DEV="0,1"
-MISS_RECON_DEV="2,2,2,3,3,3"
-MISS_DATALOADERS="5"
 MISS_PREPARE_STACKS="10.0"
 MISS_NCCL_P2P_DISABLE="false"
 WARP_MODULE="WarpM"
@@ -254,8 +251,8 @@ else
             --alignz "$ALIGNZ" \
             --axis_iter "$AXIS_ITER" \
             "${ARETOMO_AXIS_ARGS[@]}" \
-            --perdevice "$PERDEVICE" \
             "${DELETE_ARGS[@]}" \
+            --perdevice "$PERDEVICE" \
             --min_fov "$MIN_FOV" \
             --patches "$AT_PATCHES"
     fi
@@ -328,50 +325,6 @@ for xml_path in Path(".").glob("*.xml"):
     ts.save_meta(xml_path)
 PY
 
-cat > "$TS_DIR/config_template.yml" <<YAML
-general:
-  training_directory: ${TS_ABS}/
-  apply_ctf: False
-  iteration_settings:
-    - {downsample: 3, alignment: anchoring}
-    - {downsample: 2, alignment: anchoring}
-    - {downsample: 1, alignment: global}
-    - {downsample: 1, alignment: global}
-    - {downsample: 1, alignment: [3, 3]}
-    - {downsample: 1, alignment: [3, 3]}
-    - {downsample: 1, alignment: [3, 3]}
-    - {downsample: 1, alignment: [3, 3]}
-  seed: 45132
-model_training:
-  model_architecture: default
-  model_checkpoint: null
-  loss_margin: 0.5
-  learning_rate: 1.0e-3
-  weight_decay: 1.0e-4
-  max_epochs_per_iteration: 30
-  warmup_steps: 500
-  multistep_lr_scheduler:
-    milestones: [5, 15]
-    gamma: 0.5
-data_loading:
-  batch_size: 32
-  patch_size: 96
-  steps_per_epoch: 1000
-shift_generation:
-  trajectory_probability: 0.5
-  trajectory_max_shift: 10.0
-  jitter_probability: 0.5
-  jitter_max_std: 2.0
-  outlier_probability: 0.5
-  outlier_max_shift: 20.0
-  fracture_probability: 0.5
-  fracture_max_shift: 20.0
-tilt_series_alignment:
-  patch_size: 96
-  patch_overlap: 0.1
-  batch_size: 32
-YAML
-
 NCCL_LINE=""
 [[ "$MISS_NCCL_P2P_DISABLE" == "true" ]] && NCCL_LINE="export NCCL_P2P_DISABLE=1"
 
@@ -401,12 +354,14 @@ unset SLURM_NTASKS_PER_NODE
 
 python update_warp_xml.py
 
-miss-alignment train \
-    --config-file config_template.yml \
-    --training-devices "${MISS_TRAIN_DEV}" \
-    --reconstruction-devices "${MISS_RECON_DEV}" \
-    --dataloaders-per-trainer "${MISS_DATALOADERS}" \
-    --start-at-iteration 0 \
+: "\${MISSALIGNMENT_MODEL:?Missing model path from MissAlignment module}"
+# SciCORE's module points to iter8/model.ckpt. Inference takes its run directory.
+MODEL_RUN_DIR="\${MISSALIGNMENT_MODEL%/iter8/model.ckpt}"
+
+miss-alignment infer \
+    --config-file "\${MISSALIGNMENT_CONFIG:?Missing inference config from MissAlignment module}" \
+    --data-directory "${TS_ABS}" \
+    --model-run-directory "\$MODEL_RUN_DIR" \
     --prepare-stacks "${MISS_PREPARE_STACKS}"
 MISS
 
