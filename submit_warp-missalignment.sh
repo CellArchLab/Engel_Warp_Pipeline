@@ -10,8 +10,8 @@
 #SBATCH --cpus-per-task=16
 #SBATCH --gres=gpu:4
 #SBATCH --mem=400G
-#SBATCH --time=24:00:00
-#SBATCH --qos=emgpu
+#SBATCH --time=06:00:00
+#SBATCH --qos=emgpu,emgpu-fast
 #SBATCH --mail-type=none
 
 set -eo pipefail
@@ -60,6 +60,13 @@ TS_DEFOCUS_MIN="0.5"
 OUT_AVERAGE_HALVES="true"
 HALFMAP_FRAMES="true"
 
+# Switches for toggling the different parts of the pipeline.
+RUN_FRAMES_MOTION_AND_CTF="true"
+RUN_IMPORT_MDOCS="true"
+RUN_INITIAL_ALIGNMENT="true"
+RUN_QC_RECONSTRUCTION="true" # This is the reconstruction after initial alignment, before MissAlignment.
+RUN_MISS_ALIGNMENT="true" # Recommended: set this to false and check the QC reconstructions, then exclude bad tomos before launching Miss-Alignment.
+
 MISS_PREPARE_STACKS="10.0"
 MISS_NCCL_P2P_DISABLE="false"
 WARP_MODULE="WarpM"
@@ -67,6 +74,8 @@ IMOD_MODULE="IMOD"
 ARETOMO2_MODULE="AreTomo2"
 ARETOMO3_MODULE="AreTomo3"
 MISS_MODULE="MissAlignment"
+MA_MODEL_DIR="\${MISSALIGNMENT_MODEL_DIR}" # Path to the MissAlignment model run directory (e.g. iter8/). Leave like this to use the default model from EasyMode.
+MA_CONFIG="\${MISSALIGNMENT_CONFIG}" # Path to the MissAlignment config file. Leave like this to use the default config from EasyMode.
 # =============================================================================
 # END USER SETTINGS
 # =============================================================================
@@ -170,133 +179,161 @@ command -v WarpTools
 nvidia-smi -L
 mkdir -p "$FS_DIR" "$TOMOSTAR_DIR" "$TS_DIR"
 
-# 1. Frame-series settings
-WarpTools create_settings \
-    --folder_data "$DATA_FOLDER" \
-    --folder_processing "$FS_DIR" \
-    --output "$FS_SETTINGS" \
-    --extension "*.${EXTENSION}" \
-    --angpix "$ANGPIX" \
-    --bin "$PRE_BIN" \
-    "${GAIN_ARGS[@]}" \
-    "${EER_ARGS[@]}" \
-    --exposure "$EXPOSURE"
-
-# 2. Motion correction and frame CTF
-time WarpTools fs_motion_and_ctf \
-    --settings "$FS_SETTINGS" \
-    --m_grid "$M_GRID" \
-    --c_grid "$C_GRID" \
-    --c_range_max "$C_RANGE_MAX" \
-    --c_range_min "$C_RANGE_MIN" \
-    --c_defocus_max "$C_DEFOCUS_MAX" \
-    --c_defocus_min "$C_DEFOCUS_MIN" \
-    --c_use_sum \
-    --out_averages \
-    "${MOTION_HALF_ARGS[@]}" \
-    --perdevice "$PERDEVICE"
-
-WarpTools filter_quality --settings "$FS_SETTINGS" --histograms
-
-# 3. Import mdocs
-time WarpTools ts_import \
-    --mdocs "$DATA_FOLDER" \
-    --frameseries "$FS_DIR" \
-    --tilt_exposure "$EXPOSURE" \
-    --min_intensity "$MIN_INTENSITY" \
-    "${IMPORT_GEOMETRY_ARGS[@]}" \
-    --output "$TOMOSTAR_DIR"
-
-# 4. Tilt-series settings
-WarpTools create_settings \
-    --output "$TS_SETTINGS" \
-    --folder_processing "$TS_DIR" \
-    --folder_data "$TOMOSTAR_DIR" \
-    --extension "*.tomostar" \
-    --angpix "$ANGPIX" \
-    "${GAIN_ARGS[@]}" \
-    --exposure "$EXPOSURE" \
-    "${EER_ARGS[@]}" \
-    --tomo_dimensions "$TOMO_DIMENSIONS"
-
-# 5. Initial alignment
-if [[ "$USE_ETOMO" == "true" ]]; then
-    REC_SUFFIX="etomo"
-    time WarpTools ts_etomo_patches \
-        --settings "$TS_SETTINGS" \
-        --angpix "$AT_RECON_ANGPIX" \
-        --patch_size "$PATCH_SIZE" \
-        --min_fov "$MIN_FOV" \
-        "${DELETE_ARGS[@]}" \
-        --perdevice "$PERDEVICE"
+if [[ "$RUN_FRAMES_MOTION_AND_CTF" != "true" ]]; then
+    echo "Skipping frame-series motion correction and CTF estimation."
 else
-    REC_SUFFIX="aretomo"
-    if [[ "$USE_ARETOMO3" == "true" ]]; then
-        ALIGNZ_ARGS=()
-        [[ "$ALIGNZ" != "0" ]] && ALIGNZ_ARGS=(--alignz "$ALIGNZ")
-        time WarpTools ts_aretomo3 \
-            --settings "$TS_SETTINGS" \
-            --angpix "$AT_RECON_ANGPIX" \
-            "${ALIGNZ_ARGS[@]}" \
-            --axis_iter "$AXIS_ITER" \
-            "${ARETOMO_AXIS_ARGS[@]}" \
-            --perdevice "$PERDEVICE" \
-            "${DELETE_ARGS[@]}" \
-            --min_fov "$MIN_FOV" \
-            --patches "$AT_PATCHES"
-    else
-        time WarpTools ts_aretomo \
-            --settings "$TS_SETTINGS" \
-            --angpix "$AT_RECON_ANGPIX" \
-            --alignz "$ALIGNZ" \
-            --axis_iter "$AXIS_ITER" \
-            "${ARETOMO_AXIS_ARGS[@]}" \
-            "${DELETE_ARGS[@]}" \
-            --perdevice "$PERDEVICE" \
-            --min_fov "$MIN_FOV" \
-            --patches "$AT_PATCHES"
-    fi
+    echo "Running frame-series motion correction and CTF estimation."
+    # 1. Frame-series settings
+    WarpTools create_settings \
+        --folder_data "$DATA_FOLDER" \
+        --folder_processing "$FS_DIR" \
+        --output "$FS_SETTINGS" \
+        --extension "*.${EXTENSION}" \
+        --angpix "$ANGPIX" \
+        --bin "$PRE_BIN" \
+        "${GAIN_ARGS[@]}" \
+        "${EER_ARGS[@]}" \
+        --exposure "$EXPOSURE"
+
+    # 2. Motion correction and frame CTF
+    time WarpTools fs_motion_and_ctf \
+        --settings "$FS_SETTINGS" \
+        --m_grid "$M_GRID" \
+        --c_grid "$C_GRID" \
+        --c_range_max "$C_RANGE_MAX" \
+        --c_range_min "$C_RANGE_MIN" \
+        --c_defocus_max "$C_DEFOCUS_MAX" \
+        --c_defocus_min "$C_DEFOCUS_MIN" \
+        --c_use_sum \
+        --out_averages \
+        "${MOTION_HALF_ARGS[@]}" \
+        --perdevice "$PERDEVICE"
+
+    WarpTools filter_quality --settings "$FS_SETTINGS" --histograms
 fi
 
-if [[ "$AUTOLEVEL" == "true" ]]; then
-    time WarpTools ts_autolevel \
+if [[ "$RUN_IMPORT_MDOCS" != "true" ]]; then
+    echo "Skipping mdoc import."
+else
+    echo "Running mdoc import."
+    # 3. Import mdocs
+    time WarpTools ts_import \
+        --mdocs "$DATA_FOLDER" \
+        --frameseries "$FS_DIR" \
+        --tilt_exposure "$EXPOSURE" \
+        --min_intensity "$MIN_INTENSITY" \
+        "${IMPORT_GEOMETRY_ARGS[@]}" \
+        --output "$TOMOSTAR_DIR"
+
+    # 4. Tilt-series settings
+    WarpTools create_settings \
+        --output "$TS_SETTINGS" \
+        --folder_processing "$TS_DIR" \
+        --folder_data "$TOMOSTAR_DIR" \
+        --extension "*.tomostar" \
+        --angpix "$ANGPIX" \
+        "${GAIN_ARGS[@]}" \
+        --exposure "$EXPOSURE" \
+        "${EER_ARGS[@]}" \
+        --tomo_dimensions "$TOMO_DIMENSIONS"
+fi
+
+if [[ "$RUN_INITIAL_ALIGNMENT" != "true" ]]; then
+    echo "Skipping initial alignment."
+else
+    echo "Running initial alignment."
+
+    # 5. Initial alignment
+    if [[ "$USE_ETOMO" == "true" ]]; then
+        REC_SUFFIX="etomo"
+        time WarpTools ts_etomo_patches \
+            --settings "$TS_SETTINGS" \
+            --angpix "$AT_RECON_ANGPIX" \
+            --patch_size "$PATCH_SIZE" \
+            --min_fov "$MIN_FOV" \
+            "${DELETE_ARGS[@]}" \
+            --perdevice "$PERDEVICE"
+    else
+        REC_SUFFIX="aretomo"
+        if [[ "$USE_ARETOMO3" == "true" ]]; then
+            ALIGNZ_ARGS=()
+            [[ "$ALIGNZ" != "0" ]] && ALIGNZ_ARGS=(--alignz "$ALIGNZ")
+            time WarpTools ts_aretomo3 \
+                --settings "$TS_SETTINGS" \
+                --angpix "$AT_RECON_ANGPIX" \
+                "${ALIGNZ_ARGS[@]}" \
+                --axis_iter "$AXIS_ITER" \
+                "${ARETOMO_AXIS_ARGS[@]}" \
+                --perdevice "$PERDEVICE" \
+                "${DELETE_ARGS[@]}" \
+                --min_fov "$MIN_FOV" \
+                --patches "$AT_PATCHES"
+        else
+            time WarpTools ts_aretomo \
+                --settings "$TS_SETTINGS" \
+                --angpix "$AT_RECON_ANGPIX" \
+                --alignz "$ALIGNZ" \
+                --axis_iter "$AXIS_ITER" \
+                "${ARETOMO_AXIS_ARGS[@]}" \
+                "${DELETE_ARGS[@]}" \
+                --perdevice "$PERDEVICE" \
+                --min_fov "$MIN_FOV" \
+                --patches "$AT_PATCHES"
+        fi
+    fi
+
+    if [[ "$AUTOLEVEL" == "true" ]]; then
+        time WarpTools ts_autolevel \
+            --settings "$TS_SETTINGS" \
+            --angpix "$AT_RECON_ANGPIX" \
+            --patch_size "$AUTOLEVEL_PATCH_SIZE"
+    fi
+
+    # 6. Defocus handedness and tilt-series CTF
+    WarpTools ts_defocus_hand --settings "$TS_SETTINGS" "--${DEFOCUS_HAND}"
+
+    time WarpTools ts_ctf \
+        --settings "$TS_SETTINGS" \
+        --range_low "$TS_RANGE_LOW" \
+        --range_high "$TS_RANGE_HIGH" \
+        --defocus_max "$TS_DEFOCUS_MAX" \
+        --defocus_min "$TS_DEFOCUS_MIN"
+
+    TOMOSTARS=("$TOMOSTAR_DIR"/*.tomostar)
+    ((${#TOMOSTARS[@]} > 0)) || die "No tomostar files found in $TOMOSTAR_DIR"
+    for tomostar in "${TOMOSTARS[@]}"; do
+        awk 'NF > 2 {print -1*$2}' "$tomostar" > "${tomostar%.*}.tlt"
+    done
+
+    # 7. QC reconstruction
+    backup_if_exists "$TS_DIR/reconstruction"
+    backup_if_exists "$TS_DIR/reconstruction_${REC_SUFFIX}"
+
+fi
+
+if [[ "$RUN_QC_RECONSTRUCTION" != "true" ]]; then
+    echo "Skipping QC reconstruction."
+else
+    echo "Running QC reconstruction."
+
+    time WarpTools ts_reconstruct \
         --settings "$TS_SETTINGS" \
         --angpix "$AT_RECON_ANGPIX" \
-        --patch_size "$AUTOLEVEL_PATCH_SIZE"
+        --dont_invert
+
+    [[ -d "$TS_DIR/reconstruction" ]] || die "Warp QC reconstruction was not created"
+    mv -- "$TS_DIR/reconstruction" "$TS_DIR/reconstruction_${REC_SUFFIX}"
 fi
 
-# 6. Defocus handedness and tilt-series CTF
-WarpTools ts_defocus_hand --settings "$TS_SETTINGS" "--${DEFOCUS_HAND}"
+if [[ "$RUN_MISS_ALIGNMENT" != "true" ]]; then
+    echo "Skipping Miss-Alignment."
+else
+    echo "Running Miss-Alignment."
 
-time WarpTools ts_ctf \
-    --settings "$TS_SETTINGS" \
-    --range_low "$TS_RANGE_LOW" \
-    --range_high "$TS_RANGE_HIGH" \
-    --defocus_max "$TS_DEFOCUS_MAX" \
-    --defocus_min "$TS_DEFOCUS_MIN"
+    # 8. Miss-Alignment helper files
+    TS_ABS="$(cd "$TS_DIR" && pwd -P)"
 
-TOMOSTARS=("$TOMOSTAR_DIR"/*.tomostar)
-((${#TOMOSTARS[@]} > 0)) || die "No tomostar files found in $TOMOSTAR_DIR"
-for tomostar in "${TOMOSTARS[@]}"; do
-    awk 'NF > 2 {print -1*$2}' "$tomostar" > "${tomostar%.*}.tlt"
-done
-
-# 7. QC reconstruction
-backup_if_exists "$TS_DIR/reconstruction"
-backup_if_exists "$TS_DIR/reconstruction_${REC_SUFFIX}"
-
-time WarpTools ts_reconstruct \
-    --settings "$TS_SETTINGS" \
-    --angpix "$AT_RECON_ANGPIX" \
-    --dont_invert
-
-[[ -d "$TS_DIR/reconstruction" ]] || die "Warp QC reconstruction was not created"
-mv -- "$TS_DIR/reconstruction" "$TS_DIR/reconstruction_${REC_SUFFIX}"
-
-# 8. Miss-Alignment helper files
-TS_ABS="$(cd "$TS_DIR" && pwd -P)"
-
-cat > "$TS_DIR/update_warp_xml.py" <<PY
+    cat > "$TS_DIR/update_warp_xml.py" <<PY
 import torch
 from pathlib import Path
 from warpylib import TiltSeries
@@ -325,10 +362,10 @@ for xml_path in Path(".").glob("*.xml"):
     ts.save_meta(xml_path)
 PY
 
-NCCL_LINE=""
-[[ "$MISS_NCCL_P2P_DISABLE" == "true" ]] && NCCL_LINE="export NCCL_P2P_DISABLE=1"
+    NCCL_LINE=""
+    [[ "$MISS_NCCL_P2P_DISABLE" == "true" ]] && NCCL_LINE="export NCCL_P2P_DISABLE=1"
 
-cat > "$TS_DIR/submit_missalignment.sh" <<MISS
+    cat > "$TS_DIR/submit_missalignment.sh" <<MISS
 #!/bin/bash
 #SBATCH --job-name=miss_${RUN_NAME}
 #SBATCH --output=miss_%j.out
@@ -339,8 +376,8 @@ cat > "$TS_DIR/submit_missalignment.sh" <<MISS
 #SBATCH --cpus-per-task=16
 #SBATCH --gres=gpu:4
 #SBATCH --mem=200G
-#SBATCH --time=24:00:00
-#SBATCH --qos=emgpu
+#SBATCH --time=06:00:00
+#SBATCH --qos=emgpu,emgpu-fast
 
 set -Eeo pipefail
 
@@ -354,21 +391,22 @@ unset SLURM_NTASKS_PER_NODE
 
 python update_warp_xml.py
 
-: "\${MISSALIGNMENT_MODEL:?Missing model path from MissAlignment module}"
+: "\${MISSALIGNMENT_MODEL_DIR:?Missing model path from MissAlignment module}"
 # SciCORE's module points to iter8/model.ckpt. Inference takes its run directory.
-MODEL_RUN_DIR="\${MISSALIGNMENT_MODEL%/iter8/model.ckpt}"
+MODEL_RUN_DIR="${MA_MODEL_DIR}"
+MODEL_CONFIG="${MA_CONFIG}"
 
 miss-alignment infer \
-    --config-file "\${MISSALIGNMENT_CONFIG:?Missing inference config from MissAlignment module}" \
+    --config-file "\$MODEL_CONFIG" \
     --data-directory "${TS_ABS}" \
     --model-run-directory "\$MODEL_RUN_DIR" \
     --prepare-stacks "${MISS_PREPARE_STACKS}"
 MISS
 
-chmod +x "$TS_DIR/submit_missalignment.sh"
+    chmod +x "$TS_DIR/submit_missalignment.sh"
 
-# 9. Post-MissAlignment CTF and reconstruction
-cat > "submit_post_miss_${RUN_NAME}.sh" <<POST
+    # 9. Post-MissAlignment CTF and reconstruction
+    cat > "submit_post_miss_${RUN_NAME}.sh" <<POST
 #!/bin/bash
 #SBATCH -o ${RUN_NAME}_post_miss_%j.out
 #SBATCH -e ${RUN_NAME}_post_miss_%j.err
@@ -380,8 +418,8 @@ cat > "submit_post_miss_${RUN_NAME}.sh" <<POST
 #SBATCH --cpus-per-task=16
 #SBATCH --gres=gpu:4
 #SBATCH --mem=400G
-#SBATCH --time=08:00:00
-#SBATCH --qos=emgpu
+#SBATCH --time=06:00:00
+#SBATCH --qos=emgpu,emgpu-fast
 
 set -Eeo pipefail
 
@@ -430,22 +468,23 @@ echo "Post-MissAlignment output: ${TS_DIR}/reconstruction_miss"
 echo "Compatibility symlink:    ${TS_DIR}/reconstruction -> reconstruction_miss"
 POST
 
-chmod +x "submit_post_miss_${RUN_NAME}.sh"
+    chmod +x "submit_post_miss_${RUN_NAME}.sh"
 
-# 10. Submit dependency chain
-MISS_JID=$(
-    cd "$TS_DIR"
-    sbatch --parsable submit_missalignment.sh
-)
-echo "Submitted Miss-Alignment job: $MISS_JID"
+    # 10. Submit dependency chain
+    MISS_JID=$(
+        cd "$TS_DIR"
+        sbatch --parsable submit_missalignment.sh
+    )
+    echo "Submitted Miss-Alignment job: $MISS_JID"
 
-POST_JID=$(
-    sbatch --parsable \
-        --dependency="afterok:${MISS_JID}" \
-        "submit_post_miss_${RUN_NAME}.sh"
-)
-echo "Submitted post-MissAlignment reconstruction: $POST_JID"
+    POST_JID=$(
+        sbatch --parsable \
+            --dependency="afterok:${MISS_JID}" \
+            "submit_post_miss_${RUN_NAME}.sh"
+    )
+    echo "Submitted post-MissAlignment reconstruction: $POST_JID"
 
-echo "Warp processing complete; Miss-Alignment chain submitted."
-echo "QC reconstruction:        $TS_DIR/reconstruction_${REC_SUFFIX}"
-echo "Final reconstruction:     $TS_DIR/reconstruction_miss"
+    echo "Warp processing complete; Miss-Alignment chain submitted."
+    echo "QC reconstruction:        $TS_DIR/reconstruction_${REC_SUFFIX}"
+    echo "Final reconstruction:     $TS_DIR/reconstruction_miss"
+fi
